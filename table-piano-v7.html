@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Table Piano</title>
+<style>
+:root{color-scheme:dark}
+html,body{height:100%;margin:0;overflow:hidden;background:#000;overscroll-behavior:none;font:14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#fff}
+#stage{position:fixed;inset:0;background:#000}
+canvas#v{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;touch-action:none}
+#bar{position:absolute;left:0;right:56px;top:0;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:calc(6px + env(safe-area-inset-top,0px)) 8px 8px calc(8px + env(safe-area-inset-left,0px));background:linear-gradient(rgba(0,0,0,.72),rgba(0,0,0,.45))}
+#bar.hide{display:none}
+button{font:inherit;padding:7px 11px;border-radius:9px;border:1px solid rgba(255,255,255,.5);background:rgba(255,255,255,.12);color:#fff}
+button.p{background:#3b7bf0;border-color:#3b7bf0}
+button:focus-visible,input:focus-visible{outline:2px solid #8db4ff;outline-offset:2px}
+label{display:flex;gap:6px;align-items:center;color:#dfe6ee}
+input{width:90px}
+#st{flex-basis:100%;margin:0;font-size:13px;color:#dfe6ee}
+#tg{position:absolute;top:calc(6px + env(safe-area-inset-top,0px));right:calc(8px + env(safe-area-inset-right,0px));background:rgba(0,0,0,.6)}
+</style></head>
+<body>
+<div id="stage">
+<canvas id="v" width="1280" height="720"></canvas>
+<div id="bar">
+<button class="p" id="go">Start camera</button>
+<button id="lk">Lock keyboard</button>
+<button id="rc">Recapture table</button>
+<button id="rs">Reset</button>
+<button id="od">Oct −</button><button id="ou">Oct +</button>
+<button id="mk">Mask</button>
+<button id="fs">Fullscreen</button>
+<label>Finger detection <input type="range" id="dt" min="1" max="10" step="1" value="5"></label>
+<label>Tap sensitivity <input type="range" id="sn" min="1" max="10" step="1" value="6"></label>
+<p id="st"></p>
+</div>
+<button id="tg" aria-label="Show or hide controls">☰</button>
+</div>
+<script>
+const $=id=>document.getElementById(id),cv=$('v'),cx=cv.getContext('2d'),vid=document.createElement('video'),
+ sm=document.createElement('canvas'),sx=sm.getContext('2d',{willReadFrequently:true}),
+ am=document.createElement('canvas'),ax=am.getContext('2d'),tc=document.createElement('canvas'),tx=tc.getContext('2d');
+vid.playsInline=true;vid.muted=true;
+const BK=[0,1,3,4,5],SEMI=[0,2,4,5,7,9,11],LET='CDEFGAB',SHP=['C#','D#','F#','G#','A#'],FLT=['Db','Eb','Gb','Ab','Bb'],BH=.52,BW=.7,U=[[0,0],[1,0],[1,1],[0,1]],NN=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+let corners,Hf,Hi,locked=false,base=60,on=false,ac,master,lit={},hov={},lt=-1,drag=null,last={t:-1e9,n:''},ft=33,pn=0,
+ SW=256,SH=144,ref=null,pm=null,cap=null,ready=false,gain=1,mask=false,tr=[],nf=0,KW=100,aimg,bad=0,good=0,
+ Gp=null,Gp1=null,lockC=null,lost=false,fail=0,tkn=0,dev=0,live=false;
+
+function homog(s,d){const A=[];
+ for(let i=0;i<4;i++){const[x,y]=s[i],[X,Y]=d[i];A.push([x,y,1,0,0,0,-x*X,-y*X,X]);A.push([0,0,0,x,y,1,-x*Y,-y*Y,Y])}
+ for(let i=0;i<8;i++){let p=i;for(let r=i+1;r<8;r++)if(Math.abs(A[r][i])>Math.abs(A[p][i]))p=r;
+  [A[i],A[p]]=[A[p],A[i]];
+  for(let r=0;r<8;r++)if(r!=i){const f=A[r][i]/A[i][i];for(let c=i;c<9;c++)A[r][c]-=f*A[i][c]}}
+ return A.map((r,i)=>r[8]/r[i])}
+const mp=(H,x,y)=>{const w=H[6]*x+H[7]*y+1;return[(H[0]*x+H[1]*y+H[2])/w,(H[3]*x+H[4]*y+H[5])/w]};
+const upd=()=>{Hf=homog(U,corners);Hi=homog(corners,U)};
+function defCorners(){const W=cv.width,H=cv.height,Ls=W>H,w=(Ls?.86:.94)*W,h=w/(Ls?2.8:2.4),x0=(W-w)/2,y0=H*(Ls?.46:.5)-h/2;
+ corners=[[x0/W,y0/H],[(x0+w)/W,y0/H],[(x0+w)/W,(y0+h)/H],[x0/W,(y0+h)/H]];upd()}
+defCorners();
+const sc=()=>cv.width/640;
+function setSmall(){SH=Math.round(SW*cv.height/cv.width);sm.width=am.width=SW;sm.height=am.height=SH;tc.width=cv.width;tc.height=cv.height;
+ pm=new Uint8Array(SW*SH);ref=null;ready=false;tr=[];Gp=null;aimg=ax.createImageData(SW,SH);for(let i=0;i<SW*SH;i++)aimg.data[i*4+1]=255}
+setSmall();
+// capture the empty table (average of 10 frames): the reference for finding fingers
+function startCap(){if(!on)return;if(lost){defCorners();lost=false}fail=0;cap={n:0,t:performance.now()+800,s:new Float32Array(SW*SH*3)};ready=false;tr=[]}
+
+function msg(){$('st').textContent=!on?'Tap Start camera. Hold the phone in landscape, tilted down at your table, and keep it still.':!locked?'Drag the yellow corners (or the keyboard) to fit your table, then tap Lock keyboard.':'Keep hands away while the table is captured, then press a fingertip down on a key. The keyboard stays stuck to that spot on the table.'}
+
+function keyAt(u,v){
+ if(u<0||u>=1||v<0||v>1)return null;
+ const i=Math.floor(u*7);
+ if(v<BH)for(const j of[i-1,i])if(BK.includes(j)&&Math.abs(u*7-(j+1))<BW/2)return{id:'b'+j,m:base+SEMI[j]+1};
+ return{id:'w'+i,m:base+SEMI[i]}}
+function play(m){if(!ac)return;const f=440*2**((m-69)/12),t=ac.currentTime,g=ac.createGain();
+ g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(.35,t+.006);g.gain.exponentialRampToValueAtTime(.0008,t+1.8);g.connect(master);
+ [[1,1],[2,.45],[3,.2],[4,.1]].forEach(([h,a])=>{const o=ac.createOscillator(),q=ac.createGain();o.frequency.value=f*h;q.gain.value=a;o.connect(q);q.connect(g);o.start(t);o.stop(t+1.9)})}
+function hit(u,v,now){const k=keyAt(u,v);if(k){lit[k.id]=now;last={t:now,n:NN[k.m%12]+(Math.floor(k.m/12)-1)};play(k.m)}}
+
+const P=(u,v)=>{const[x,y]=mp(Hf,u,v);return[x*cv.width,y*cv.height]};
+// keys are drawn flat on the table plane, like a sticker, so what you see is exactly what you can press
+function drawKeys(now){
+ const[ax_,ay]=P(.5,.75),[bx,by]=P(.5+1/7,.75),kw=Math.hypot(bx-ax_,by-ay),g=.004,
+ L=id=>now-(lit[id]||-1e9)<260,hv=id=>now-(hov[id]||-1e9)<120,
+ q=(pts,f)=>{cx.beginPath();pts.forEach(([u,v],k)=>{const[x,y]=P(u,v);k?cx.lineTo(x,y):cx.moveTo(x,y)});cx.closePath();cx.fillStyle=f;cx.fill()};
+ KW=kw;
+ q([[-.01,-.025],[1.01,-.025],[1.01,1.025],[-.01,1.025]],'rgba(255,255,255,.22)');
+ q(U,'rgba(30,22,22,.35)');
+ cx.textAlign='center';cx.textBaseline='middle';
+ for(let i=0;i<7;i++){const a=i/7+g,b=(i+1)/7-g,id='w'+i;
+  q([[a,0],[b,0],[b,1],[a,1]],L(id)?'rgba(91,148,245,.8)':hv(id)?'rgba(255,255,255,.82)':'rgba(255,251,244,.62)');
+  q([[a,.92],[b,.92],[b,1],[a,1]],'rgba(0,0,0,.13)');
+  const[x,y]=P((i+.5)/7,.76);cx.fillStyle='rgba(60,35,35,.92)';cx.font=`bold ${kw*.4}px system-ui`;cx.fillText(LET[i]+(i?'':base/12-1),x,y)}
+ BK.forEach((j,n)=>{const c=(j+1)/7,hw=BW/14,id='b'+j;
+  q([[c-hw,BH],[c+hw,BH],[c+hw+.006,BH+.05],[c-hw+.006,BH+.05]],'rgba(0,0,0,.28)');
+  q([[c-hw,0],[c+hw,0],[c+hw,BH],[c-hw,BH]],L(id)?'rgba(91,148,245,.95)':hv(id)?'rgba(95,78,78,.95)':'rgba(40,30,30,.9)');
+  q([[c-hw,0],[c+hw,0],[c+hw,.04],[c-hw,.04]],'rgba(255,255,255,.14)');
+  const[x1,y1]=P(c,BH*.28),[x2,y2]=P(c,BH*.68);cx.fillStyle='#f4eeee';cx.font=`bold ${kw*.26}px system-ui`;cx.fillText(SHP[n],x1,y1);cx.fillText(FLT[n],x2,y2)})}
+
+// ---- sticking the keyboard to the table: track the camera's motion from the scene around the keyboard ----
+function gray(d){const N=SW*SH,g=new Float32Array(N);for(let i=0,p=0;i<N;i++,p+=4)g[i]=.299*d[p]+.587*d[p+1]+.114*d[p+2];
+ const w=SW>>1,h=SH>>1,g1=new Float32Array(w*h);for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=2*y*SW+2*x;g1[y*w+x]=(g[i]+g[i+1]+g[i+SW]+g[i+SW+1])/4}
+ return[g,g1]}
+const bs=(I,w,h,x,y)=>{x=Math.max(0,Math.min(w-1.001,x));y=Math.max(0,Math.min(h-1.001,y));const x0=x|0,y0=y|0,fx=x-x0,fy=y-y0,i=y0*w+x0;return(I[i]*(1-fx)+I[i+1]*fx)*(1-fy)+(I[i+w]*(1-fx)+I[i+w+1]*fx)*fy};
+function lk(A,B,w,h,x,y,dx,dy,r){ // Lucas-Kanade: where did the patch around (x,y) in A move to in B?
+ let a=0,b=0,c=0;const ix=[],iy=[],ia=[],n=(2*r+1)**2;
+ for(let j=-r;j<=r;j++)for(let i=-r;i<=r;i++){const X=x+i,Y=y+j,gx=(bs(A,w,h,X+1,Y)-bs(A,w,h,X-1,Y))/2,gy=(bs(A,w,h,X,Y+1)-bs(A,w,h,X,Y-1))/2;ix.push(gx);iy.push(gy);ia.push(bs(A,w,h,X,Y));a+=gx*gx;b+=gx*gy;c+=gy*gy}
+ const det=a*c-b*b,l=(a+c)/2-Math.hypot((a-c)/2,b);if(l<n*6||det<1)return null;
+ for(let it=0;it<4;it++){let e1=0,e2=0,k=0;
+  for(let j=-r;j<=r;j++)for(let i=-r;i<=r;i++,k++){const t=bs(B,w,h,x+i+dx,y+j+dy)-ia[k];e1+=ix[k]*t;e2+=iy[k]*t}
+  const ux=-(c*e1-b*e2)/det,uy=-(a*e2-b*e1)/det;dx+=ux;dy+=uy;if(ux*ux+uy*uy<4e-4)break}
+ return[dx,dy]}
+function feats(ex){const out=[]; // well-textured spots (one per grid cell), skipping the keyboard/hand area
+ for(let Y=8;Y<SH-16;Y+=12)for(let X=8;X<SW-20;X+=16){let best=null,bl=300;
+  for(let y=Y;y<Y+12;y+=3)for(let x=X;x<X+16;x+=3){if(ex(x,y))continue;
+   let a=0,b=0,c=0;for(let j=-2;j<=2;j++)for(let i=-2;i<=2;i++){const p=(y+j)*SW+x+i,gx=(Gp[p+1]-Gp[p-1])/2,gy=(Gp[p+SW]-Gp[p-SW])/2;a+=gx*gx;b+=gx*gy;c+=gy*gy}
+   const l=(a+c)/2-Math.hypot((a-c)/2,b);if(l>bl){bl=l;best=[x,y]}}
+  if(best)out.push(best)}
+ return out}
+function fit(P,Q){let idx=P.map((_,i)=>i),M=null; // rotation+scale+shift, ignoring outliers
+ for(let it=0;it<3;it++){const n=idx.length;if(n<6)return null;
+  let px=0,py=0,qx=0,qy=0;for(const i of idx){px+=P[i][0];py+=P[i][1];qx+=Q[i][0];qy+=Q[i][1]}px/=n;py/=n;qx/=n;qy/=n;
+  let sn=0,sa=0,sb=0;for(const i of idx){const dx=P[i][0]-px,dy=P[i][1]-py,ex=Q[i][0]-qx,ey=Q[i][1]-qy;sn+=dx*dx+dy*dy;sa+=dx*ex+dy*ey;sb+=dx*ey-dy*ex}
+  if(sn<1)return null;
+  const a=sa/sn,b=sb/sn;M=[a,b,qx-(a*px-b*py),qy-(b*px+a*py)];
+  const rs=P.map((p,i)=>Math.hypot(a*p[0]-b*p[1]+M[2]-Q[i][0],b*p[0]+a*p[1]+M[3]-Q[i][1])),med=[...rs].sort((x,y)=>x-y)[rs.length>>1],th=Math.max(.4,2.5*med);
+  idx=rs.map((r,i)=>i).filter(i=>rs[i]<=th)}
+ return idx.length>=6?{M,n:idx.length}:null}
+function motion(G,G1){
+ const xs=corners.map(c=>c[0]*SW),ys=corners.map(c=>c[1]*SH),x0=Math.min(...xs)-SW*.1,x1=Math.max(...xs)+SW*.1,y0=Math.min(...ys)-SH*.15,
+ F=feats((x,y)=>x>x0&&x<x1&&y>y0),Pp=[],Qq=[];
+ for(const[x,y]of F){const c=lk(Gp1,G1,SW>>1,SH>>1,x/2,y/2,0,0,3);if(!c)continue;const f=lk(Gp,G,SW,SH,x,y,c[0]*2,c[1]*2,3);if(f){Pp.push([x,y]);Qq.push([x+f[0],y+f[1]])}}
+ tkn=0;if(Pp.length<6)return;
+ const r=fit(Pp,Qq);if(!r){fail++;return}
+ tkn=r.n;const[a,b,tx,ty]=r.M,s=Math.hypot(a,b);
+ if(s<.9||s>1.1){fail++;return}
+ fail=0;
+ if(Math.hypot(a-1,b)<4e-4&&Math.hypot(tx,ty)<.06)return;   // ignore tiny jitter so the keyboard does not creep
+ corners=corners.map(([nx,ny])=>{const px=nx*SW,py=ny*SH;return[(a*px-b*py+tx)/SW,(b*px+a*py+ty)/SH]});upd()}
+
+// ---- fingertips: compare each frame with the empty-table reference ----
+function process(now){
+ live=false;
+ sx.drawImage(vid,0,0,SW,SH);
+ const d=sx.getImageData(0,0,SW,SH).data,N=SW*SH,[G,G1]=gray(d);
+ if(locked&&Gp&&Gp.length===N&&!lost)motion(G,G1);
+ Gp=G;Gp1=G1;
+ if(cap){if(now<cap.t)return[];
+  for(let i=0,p=0;i<N;i++,p+=4){cap.s[i*3]+=d[p];cap.s[i*3+1]+=d[p+1];cap.s[i*3+2]+=d[p+2]}
+  if(++cap.n>=10){ref=cap.s.map(v=>v/10);cap=null;ready=true;pm.fill(0);gain=1;bad=0;good=0;fail=0;lost=false;lockC=corners.map(c=>[...c])}
+  return[]}
+ if(!ready)return[];
+ dev=Math.max(...corners.map((c,i)=>Math.hypot((c[0]-lockC[i][0])*SW,(c[1]-lockC[i][1])*SH)));
+ let a=0,b=0;for(let i=0;i<N;i+=3)if(!pm[i]){a+=d[i*4]+d[i*4+1]+d[i*4+2];b+=ref[i*3]+ref[i*3+1]+ref[i*3+2]}
+ if(b>0)gain=Math.min(1.6,Math.max(.6,gain*.8+a/b*.2));   // follow the phone's auto-exposure
+ const T=55-4*$('dt').value,m=new Uint8Array(N),al=new Uint8Array(N),ur=!lost&&dev<=3;let fg=0;
+ for(let i=0,p=0;i<N;i++,p+=4){const i3=i*3,df=(Math.abs(d[p]-ref[i3]*gain)+Math.abs(d[p+1]-ref[i3+1]*gain)+Math.abs(d[p+2]-ref[i3+2]*gain))/2;
+  if(df>T){m[i]=1;fg++}else if(ur){ref[i3]+=(d[p]/gain-ref[i3])*.02;ref[i3+1]+=(d[p+1]/gain-ref[i3+1])*.02;ref[i3+2]+=(d[p+2]/gain-ref[i3+2])*.02}
+  al[i]=Math.max(0,Math.min(255,(df-.45*T)*255/(.9*T)))}
+ pm=m;bad=fg>N*.4?bad+1:0;good=fg<N*.15?good+1:0;
+ // camera has left the keyboard's area: hide it, and bring it back when the original view returns
+ if(!lost&&(fail>8||(tkn===0&&bad>15)||corners.some(c=>!isFinite(c[0]+c[1]))))lost=true;
+ if(lost){if(good>5){corners=lockC.map(c=>[...c]);upd();lost=false;fail=0}return[]}
+ if(dev>3)return[];
+ live=true;
+ // soft cut-out of the hand (specks removed), drawn over the keys with blurred edges
+ const ad=aimg.data;
+ for(let y=1;y<SH-1;y++)for(let x=1;x<SW-1;x++){const i=y*SW+x;ad[i*4+3]=(m[i]+m[i-1]+m[i+1]+m[i-SW]+m[i+SW])>=3?al[i]:0}
+ ax.putImageData(aimg,0,0);
+ const top=new Array(SW).fill(999),MR=Math.max(4,Math.round(SH*.05));
+ for(let x=0;x<SW;x++)for(let y=0;y<SH-MR;y++)if(m[y*SW+x]){let r=1;while(y+r<SH&&m[(y+r)*SW+x])r++;if(r>=MR){top[x]=y;break}y+=r}
+ const tips=[],R=3;
+ for(let x=R+3;x<SW-R-3;x++){const t=top[x];if(t>=999)continue;let ok=1;
+  for(let k=-R;k<=R;k++)if(top[x+k]<t||(k<0&&top[x+k]==t))ok=0;
+  if(ok&&top[x-R-3]>t+1&&top[x+R+3]>t+1){const[u,v]=mp(Hi,x/SW,t/SH);if(u>-.15&&u<1.15&&v>-.5&&v<1.3)tips.push([x,t])}}
+ return tips.slice(0,10)}
+
+function hands(){tx.imageSmoothingEnabled=true;tx.imageSmoothingQuality='high';
+ tx.globalCompositeOperation='copy';tx.filter='none';tx.drawImage(vid,0,0,tc.width,tc.height);
+ tx.globalCompositeOperation='destination-in';tx.filter=`blur(${Math.max(2,cv.width/400)}px)`;tx.drawImage(am,0,0,tc.width,tc.height);
+ tx.filter='none';tx.globalCompositeOperation='source-over';cx.drawImage(tc,0,0)}
+
+// tap = fingertip dropped far enough (in key widths) from its highest point in the last 0.35 s, then stopped
+function trackTips(tips,now){
+ const KS=Math.max(4,KW*SW/cv.width),D=.62-.05*$('sn').value;
+ tr.forEach(t=>t.u=0);
+ for(const[x,y]of tips){
+  let b=null,bd=KS*.8;for(const t of tr)if(!t.u){const dd=Math.hypot(t.x-x,t.y-y);if(dd<bd){bd=dd;b=t}}
+  if(!b){b={h:[],st:0,cool:0,fl:-1e9,fy:0,py:y,miss:0};tr.push(b)}
+  b.u=1;b.miss=0;b.x=x;b.y=y;b.h.push([now,y]);while(b.h[0][0]<now-350)b.h.shift();
+  b.v=(y-b.py)/KS;b.py=y;b.d=(y-Math.min(...b.h.map(p=>p[1])))/KS}
+ tr.forEach(t=>{if(!t.u)t.miss++});tr=tr.filter(t=>t.miss<4);
+ const act=tr.filter(t=>!t.miss),mx=Math.max(0,...act.map(t=>t.d)),
+ pos=t=>mp(Hi,t.x/SW,(t.y+.15*KS)/SH),   // the finger pad touches a little behind the silhouette tip
+ qual=act.filter(t=>!t.st&&now>t.cool&&t.h.length>2&&t.d>=D&&t.d>=.6*mx&&(t.v<.03||t.d>=1.7*D)).sort((a,b)=>b.d-a.d);
+ qual.forEach((t,i)=>{t.st=1;t.fy=t.y;t.cool=now+200;if(i<3){const[u,v]=pos(t),k=keyAt(u,v);if(k&&now-(lit[k.id]||-1e9)>150){hit(u,v,now);t.fl=now}}});
+ act.forEach(t=>{
+  const kk=keyAt(...pos(t));if(kk)hov[kk.id]=now;
+  if(t.st&&!qual.includes(t)&&(t.y<t.fy-.4*D*KS||now>t.cool+400)){t.st=0;t.h=[[now,t.y]]}
+  cx.beginPath();cx.arc(t.x/SW*cv.width,t.y/SH*cv.height,5*sc(),0,7);cx.fillStyle=now-t.fl<250?'#ffd400':'rgba(255,255,255,.7)';cx.fill()});
+ return act.length}
+
+function ban(t,z){cx.font=`bold ${z*1.3}px system-ui`;cx.textAlign='center';const w=cx.measureText(t).width+z*2,y=cv.height*.08;cx.fillStyle='rgba(0,0,0,.7)';cx.fillRect((cv.width-w)/2,y,w,z*2.2);cx.fillStyle='#ffd400';cx.fillText(t,cv.width/2,y+z*1.1)}
+function hud(now){const z=cv.width/28,pad=z*.4,y=cv.height-pad-z*1.5;cx.font=`bold ${z}px system-ui`;cx.textBaseline='middle';cx.textAlign='left';
+ const a=ready?`fingers: ${nf} · ${Math.round(1000/ft)} fps · track ${tkn}`:locked?'capturing table…':'lock the keyboard to start';
+ cx.fillStyle='rgba(0,0,0,.6)';cx.fillRect(pad,y,cx.measureText(a).width+z,z*1.5);cx.fillStyle='#fff';cx.fillText(a,pad+z*.5,y+z*.75);
+ if(cap)ban('Keep hands away… capturing table',z);
+ else if(lost)ban('Keyboard is out of view. Point the camera back at the table spot.',z);
+ else if(ready&&dev>3)ban('Camera moved. Move back, or open ☰ and tap Recapture table.',z);
+ if(now-last.t<1200&&!lost){const bw=z*4;cx.font=`bold ${z}px system-ui`;cx.fillStyle='rgba(0,0,0,.6)';cx.fillRect(cv.width-pad-bw,y,bw,z*1.5);cx.fillStyle='#ffd400';cx.textAlign='center';cx.fillText('♪ '+last.n,cv.width-pad-bw/2,y+z*.75)}}
+
+function loop(){
+ requestAnimationFrame(loop);
+ if(!on||vid.currentTime===lt)return;
+ lt=vid.currentTime;const now=performance.now();
+ const vw=vid.videoWidth,vh=vid.videoHeight,RS=Math.max(1,1280/Math.max(vw||1,vh||1)),tw=Math.round(vw*RS),th=Math.round(vh*RS);
+ if(vw&&(tw!==cv.width||th!==cv.height)){cv.width=tw;cv.height=th;defCorners();setSmall();lost=false;if(locked)startCap()}
+ ft=ft*.9+Math.min(now-pn,200)*.1;pn=now;
+ cx.drawImage(vid,0,0,cv.width,cv.height);
+ const tips=process(now);
+ nf=0;
+ if(!lost){drawKeys(now);
+  if(live){hands();if(mask){cx.globalAlpha=.55;cx.drawImage(am,0,0,cv.width,cv.height);cx.globalAlpha=1}}
+  nf=trackTips(live?tips:[],now)}
+ hud(now);
+ if(!locked)corners.forEach(([x,y])=>{cx.beginPath();cx.arc(x*cv.width,y*cv.height,cv.width/45,0,7);cx.fillStyle='rgba(255,212,0,.85)';cx.fill()})}
+
+const pt=e=>{const r=cv.getBoundingClientRect(),s=Math.min(r.width/cv.width,r.height/cv.height),w=cv.width*s,h=cv.height*s;return[(e.clientX-r.left-(r.width-w)/2)/w,(e.clientY-r.top-(r.height-h)/2)/h,w,h]};
+cv.onpointerdown=e=>{if(!on)return;const[x,y,w,h]=pt(e);
+ if(locked){if(!lost){const[u,v]=mp(Hi,x,y);hit(u,v,performance.now())}return}
+ let k=-1,bd=48;corners.forEach(([a,b],i)=>{const dd=Math.hypot((a-x)*w,(b-y)*h);if(dd<bd){bd=dd;k=i}});
+ if(k>=0)drag={k};else if(keyAt(...mp(Hi,x,y)))drag={all:1,x,y,c:corners.map(c=>[...c])};
+ if(drag)cv.setPointerCapture(e.pointerId)};
+cv.onpointermove=e=>{if(!drag)return;const[x,y]=pt(e);
+ if(drag.all){const dx=x-drag.x,dy=y-drag.y;corners=drag.c.map(([a,b])=>[a+dx,b+dy])}else corners[drag.k]=[x,y];upd()};
+cv.onpointerup=cv.onpointercancel=()=>{drag=null};
+
+$('go').onclick=async()=>{try{
+ if(!ac){ac=new(window.AudioContext||window.webkitAudioContext)();master=ac.createGain();master.gain.value=.4;master.connect(ac.destination)}
+ await ac.resume();
+ vid.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:960},height:{ideal:540},frameRate:{ideal:30}},audio:false});
+ await vid.play();on=true;msg()
+}catch(e){$('st').textContent='Camera problem: '+e.message}};
+$('lk').onclick=()=>{locked=!locked;$('lk').textContent=locked?'Adjust keyboard':'Lock keyboard';
+ if(locked)startCap();else{ready=false;cap=null;tr=[];lost=false;fail=0;lockC=null}
+ $('bar').classList.toggle('hide',locked);msg()};
+$('rc').onclick=startCap;
+$('rs').onclick=defCorners;
+$('mk').onclick=()=>{mask=!mask};
+$('od').onclick=()=>{base=Math.max(36,base-12)};
+$('ou').onclick=()=>{base=Math.min(84,base+12)};
+$('tg').onclick=()=>$('bar').classList.toggle('hide');
+$('fs').onclick=async()=>{try{await document.documentElement.requestFullscreen();await screen.orientation.lock('landscape')}catch(e){}};
+msg();requestAnimationFrame(loop);
+</script></body></html>
